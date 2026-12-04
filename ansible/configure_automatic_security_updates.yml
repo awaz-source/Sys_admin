@@ -1,0 +1,121 @@
+---
+# Enable automatic installation of security updates on Debian- and Red Hat-family systems.
+#
+# Usage:
+#   ansible-playbook -i inventory ansible/configure_automatic_security_updates.yml
+#
+# Preview changes:
+#   ansible-playbook -i inventory ansible/configure_automatic_security_updates.yml --check --diff
+#
+# Defaults deliberately disable automatic reboots. Override from inventory when
+# a tested maintenance and recovery process permits them:
+#   automatic_security_updates_reboot: true
+#
+# Red Hat-family hosts use dnf-automatic-install.timer. Override the timer name
+# if the distribution packages a different unit:
+#   automatic_security_updates_redhat_timer: dnf-automatic-install.timer
+
+- name: Configure automatic security updates
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    automatic_security_updates_reboot: false
+    automatic_security_updates_redhat_timer: dnf-automatic-install.timer
+
+  pre_tasks:
+    - name: Confirm this play is running on a supported Linux family
+      ansible.builtin.assert:
+        that:
+          - ansible_system == "Linux"
+          - ansible_os_family in ["Debian", "RedHat"]
+        fail_msg: This playbook supports Debian- and Red Hat-family Linux hosts only.
+
+    - name: Confirm systemd manages services
+      ansible.builtin.assert:
+        that:
+          - ansible_service_mgr == "systemd"
+        fail_msg: This playbook requires systemd timers.
+
+  tasks:
+    - name: Install unattended-upgrades on Debian-family hosts
+      ansible.builtin.package:
+        name: unattended-upgrades
+        state: present
+      when: ansible_os_family == "Debian"
+
+    - name: Configure Debian automatic security update behavior
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/52automatic-security-updates
+        owner: root
+        group: root
+        mode: "0644"
+        backup: true
+        content: |
+          // Managed by Ansible: configure_automatic_security_updates.yml
+          APT::Periodic::Enable "1";
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Download-Upgradeable-Packages "1";
+          APT::Periodic::Unattended-Upgrade "1";
+          APT::Periodic::AutocleanInterval "7";
+          Unattended-Upgrade::Automatic-Reboot "{{ automatic_security_updates_reboot | bool | ternary('true', 'false') }}";
+      when: ansible_os_family == "Debian"
+
+    - name: Enable Debian update timers
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - apt-daily.timer
+        - apt-daily-upgrade.timer
+      when: ansible_os_family == "Debian"
+
+    - name: Install dnf-automatic on Red Hat-family hosts
+      ansible.builtin.package:
+        name: dnf-automatic
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: Restrict dnf-automatic to security updates
+      ansible.builtin.lineinfile:
+        path: /etc/dnf/automatic.conf
+        regexp: '^\s*upgrade_type\s*='
+        insertafter: '^\[commands\]'
+        line: upgrade_type = security
+        backup: true
+      when: ansible_os_family == "RedHat"
+
+    - name: Enable installation by dnf-automatic
+      ansible.builtin.lineinfile:
+        path: /etc/dnf/automatic.conf
+        regexp: '^\s*apply_updates\s*='
+        insertafter: '^\[commands\]'
+        line: apply_updates = yes
+        backup: true
+      when: ansible_os_family == "RedHat"
+
+    - name: Disable automatic reboot commands for dnf-automatic
+      ansible.builtin.lineinfile:
+        path: /etc/dnf/automatic.conf
+        regexp: '^\s*reboot\s*='
+        insertafter: '^\[commands\]'
+        line: "reboot = {{ automatic_security_updates_reboot | bool | ternary('when-needed', 'never') }}"
+      when: ansible_os_family == "RedHat"
+
+    - name: Enable the Red Hat automatic installation timer
+      ansible.builtin.systemd_service:
+        name: "{{ automatic_security_updates_redhat_timer }}"
+        enabled: true
+        state: started
+      when: ansible_os_family == "RedHat"
+
+  post_tasks:
+    - name: Report the enabled automatic update mechanism
+      ansible.builtin.debug:
+        msg: >-
+          Automatic security updates are enabled through
+          {{ 'apt-daily-upgrade.timer' if ansible_os_family == 'Debian'
+             else automatic_security_updates_redhat_timer }};
+          automatic reboot is {{ automatic_security_updates_reboot | bool | ternary('enabled', 'disabled') }}.
